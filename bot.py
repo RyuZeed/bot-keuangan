@@ -78,29 +78,36 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
         print("INPUT:", tipe, jumlah, ket)
 
         if tipe == "+":
-           kategori = get_kategori(ket)
+            kategori = get_kategori(ket)
 
-sheet.append_row([
-    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-    nama,
-    "Pengeluaran",
-    jumlah,
-    ket,
-    kategori
-])
-            await update.message.reply_text(f"✅ Pemasukan: Rp{format_rupiah(jumlah)}")
+            sheet.append_row([
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                nama,
+                "Pemasukan",
+                jumlah,
+                ket,
+                kategori
+            ])
+
+            await update.message.reply_text(
+                f"✅ {ket}\nRp{format_rupiah(jumlah)}\n📂 {kategori}"
+            )
 
         elif tipe == "-":
+            kategori = get_kategori(ket)
+
             sheet.append_row([
                 datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 nama,
                 "Pengeluaran",
                 jumlah,
-                ket
+                ket,
+                kategori
             ])
+
             await update.message.reply_text(
-    f"💸 {ket}\nRp{format_rupiah(jumlah)}\n📂 {kategori}"
-)
+                f"💸 {ket}\nRp{format_rupiah(jumlah)}\n📂 {kategori}"
+            )
 
         else:
             await update.message.reply_text("Gunakan format: + atau -")
