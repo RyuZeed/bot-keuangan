@@ -21,6 +21,21 @@ client = gspread.authorize(creds)
 sheet = client.open_by_url(SPREADSHEET_URL).sheet1
 
 # ===== FUNGSI =====
+KATEGORI = {
+    "makan": ["bakso", "nasi", "mie", "ayam", "kopi"],
+    "transport": ["bensin", "gojek", "grab", "tol"],
+    "belanja": ["indomaret", "alfamart", "supermarket", "hari hari", "warung"],
+    "hiburan": ["game", "netflix", "bioskop", "topup", "top up"],
+}
+def get_kategori(keterangan):
+    ket = keterangan.lower()
+
+    for kategori, keywords in KATEGORI.items():
+        for k in keywords:
+            if k in ket:
+                return kategori
+
+    return "lainnya"
 def parse_jumlah(text):
     text = text.lower().replace(".", "").replace(",", "")
 
@@ -63,13 +78,16 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
         print("INPUT:", tipe, jumlah, ket)
 
         if tipe == "+":
-            sheet.append_row([
-                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                nama,
-                "Pemasukan",
-                jumlah,
-                ket
-            ])
+           kategori = get_kategori(ket)
+
+sheet.append_row([
+    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    nama,
+    "Pengeluaran",
+    jumlah,
+    ket,
+    kategori
+])
             await update.message.reply_text(f"✅ Pemasukan: Rp{format_rupiah(jumlah)}")
 
         elif tipe == "-":
@@ -80,7 +98,9 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 jumlah,
                 ket
             ])
-            await update.message.reply_text(f"💸 Pengeluaran: Rp{format_rupiah(jumlah)}")
+            await update.message.reply_text(
+    f"💸 {ket}\nRp{format_rupiah(jumlah)}\n📂 {kategori}"
+)
 
         else:
             await update.message.reply_text("Gunakan format: + atau -")
