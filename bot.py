@@ -24,19 +24,17 @@ sheet = client.open_by_url(SPREADSHEET_URL).sheet1
 def parse_jumlah(text):
     text = text.lower().replace(".", "").replace(",", "")
 
-text = text.lower()
+    if "jt" in text:
+        angka = float(text.replace("jt", ""))
+        return int(angka * 1_000_000)
 
-if "jt" in text:
-    angka = float(text.replace("jt", ""))
-    return int(angka * 1_000_000)
+    elif "rb" in text:
+        angka = float(text.replace("rb", ""))
+        return int(angka * 1_000)
 
-elif "rb" in text:
-    angka = float(text.replace("rb", ""))
-    return int(angka * 1_000)
-
-elif "k" in text:
-    angka = float(text.replace("k", ""))
-    return int(angka * 1_000)
+    elif "k" in text:
+        angka = float(text.replace("k", ""))
+        return int(angka * 1_000)
 
     else:
         return int(text)
