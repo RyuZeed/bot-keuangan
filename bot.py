@@ -7,7 +7,7 @@ import os
 import json
 
 # ===== CONFIG =====
-TOKEN = "8790305511:AAFRDzK6aB6rNW8x_wit0kBQr7x-BGLcMPQ"
+TOKEN = "8790305511:AAFRDzK6aB6rNW8x_wit0kBQr7x-BGLcMPQ"  # ⚠️ GANTI TOKEN
 ALLOWED_USERS = [859048456, 6353157729]
 SPREADSHEET_URL = "https://docs.google.com/spreadsheets/d/1_qJpw3JLDGsXclBqUARRmrUI0eRJ9JDfC6YC2CNjuec/edit"
 
@@ -20,13 +20,17 @@ client = gspread.authorize(creds)
 
 sheet = client.open_by_url(SPREADSHEET_URL).sheet1
 
-# ===== FUNGSI =====
+# ===== KATEGORI =====
 KATEGORI = {
-    "makan": ["bakso", "nasi", "mie", "ayam", "kopi"],
+    "makan": ["bakso", "nasi", "mie", "ayam", "kopi", "makan"],
     "transport": ["bensin", "gojek", "grab", "tol"],
-    "belanja": ["indomaret", "alfamart", "supermarket", "hari hari", "warung"],
+    "belanja": ["indomaret", "alfamart", "supermarket", "hari hari", "warung", "jajan"],
     "hiburan": ["game", "netflix", "bioskop", "topup", "top up"],
+    "ambil uang": ["narik duit", "ambil uang"],
+    "restock": ["restock", "restock bb", "restock blade ball", "restock ps99"],
+    "profit": ["profit bb", "profit ps99", "gajian itemku", "gajian u7"],
 }
+
 def get_kategori(keterangan):
     ket = keterangan.lower()
 
@@ -36,6 +40,8 @@ def get_kategori(keterangan):
                 return kategori
 
     return "lainnya"
+
+# ===== PARSE ANGKA =====
 def parse_jumlah(text):
     text = text.lower().replace(".", "").replace(",", "")
 
@@ -57,7 +63,7 @@ def parse_jumlah(text):
 def format_rupiah(angka):
     return f"{angka:,}".replace(",", ".")
 
-# ===== HANDLE PESAN =====
+# ===== HANDLE =====
 async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.message.chat_id
 
@@ -71,15 +77,19 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         parts = text.split()
 
+        if len(parts) < 2:
+            await update.message.reply_text("Format salah 😅\nContoh: - 20000 kopi")
+            return
+
         tipe = parts[0]
         jumlah = parse_jumlah(parts[1])
         ket = " ".join(parts[2:]) if len(parts) > 2 else ""
 
-        print("INPUT:", tipe, jumlah, ket)
+        kategori = get_kategori(ket)
+
+        print("INPUT:", tipe, jumlah, ket, kategori)
 
         if tipe == "+":
-            kategori = get_kategori(ket)
-
             sheet.append_row([
                 datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 nama,
@@ -94,8 +104,6 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
         elif tipe == "-":
-            kategori = get_kategori(ket)
-
             sheet.append_row([
                 datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 nama,
@@ -118,7 +126,6 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ===== RUN =====
 app = ApplicationBuilder().token(TOKEN).build()
-
 app.add_handler(MessageHandler(filters.TEXT, handle))
 
 print("🤖 Bot berjalan...")
