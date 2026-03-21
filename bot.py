@@ -3,25 +3,46 @@ from telegram.ext import ApplicationBuilder, MessageHandler, filters, ContextTyp
 import gspread
 from oauth2client.service_account import ServiceAccountCredentials
 from datetime import datetime
+import os
+import json
 
 # ===== CONFIG =====
 TOKEN = "8790305511:AAFRDzK6aB6rNW8x_wit0kBQr7x-BGLcMPQ"
 ALLOWED_USERS = [859048456, 6353157729]
-SPREADSHEET_URL = "https://docs.google.com/spreadsheets/d/1_qJpw3JLDGsXclBqUARRmrUI0eRJ9JDfC6YC2CNjuec/edit?gid=0#gid=0"
+SPREADSHEET_URL = "https://docs.google.com/spreadsheets/d/1_qJpw3JLDGsXclBqUARRmrUI0eRJ9JDfC6YC2CNjuec/edit"
 
 # ===== GOOGLE SHEETS =====
 scope = ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"]
 
-import os
-import json
-from oauth2client.service_account import ServiceAccountCredentials
-
 creds_dict = json.loads(os.environ["GOOGLE_CREDENTIALS"])
-
 creds = ServiceAccountCredentials.from_json_keyfile_dict(creds_dict, scope)
 client = gspread.authorize(creds)
 
 sheet = client.open_by_url(SPREADSHEET_URL).sheet1
+
+# ===== FUNGSI =====
+def parse_jumlah(text):
+    text = text.lower().replace(".", "").replace(",", "")
+
+text = text.lower()
+
+if "jt" in text:
+    angka = float(text.replace("jt", ""))
+    return int(angka * 1_000_000)
+
+elif "rb" in text:
+    angka = float(text.replace("rb", ""))
+    return int(angka * 1_000)
+
+elif "k" in text:
+    angka = float(text.replace("k", ""))
+    return int(angka * 1_000)
+
+    else:
+        return int(text)
+
+def format_rupiah(angka):
+    return f"{angka:,}".replace(",", ".")
 
 # ===== HANDLE PESAN =====
 async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -38,14 +59,12 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parts = text.split()
 
         tipe = parts[0]
-        jumlah = int(parts[1])
+        jumlah = parse_jumlah(parts[1])
         ket = " ".join(parts[2:]) if len(parts) > 2 else ""
 
-        # DEBUG biar kelihatan di CMD
         print("INPUT:", tipe, jumlah, ket)
 
         if tipe == "+":
-            print("➡️ MASUK PEMASUKAN")
             sheet.append_row([
                 datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 nama,
@@ -53,10 +72,9 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 jumlah,
                 ket
             ])
-            await update.message.reply_text("✅ Pemasukan dicatat")
+            await update.message.reply_text(f"✅ Pemasukan: Rp{format_rupiah(jumlah)}")
 
         elif tipe == "-":
-            print("➡️ MASUK PENGELUARAN")
             sheet.append_row([
                 datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 nama,
@@ -64,7 +82,7 @@ async def handle(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 jumlah,
                 ket
             ])
-            await update.message.reply_text("💸 Pengeluaran dicatat")
+            await update.message.reply_text(f"💸 Pengeluaran: Rp{format_rupiah(jumlah)}")
 
         else:
             await update.message.reply_text("Gunakan format: + atau -")
