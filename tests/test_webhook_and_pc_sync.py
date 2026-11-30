@@ -315,6 +315,57 @@ class TestWebhookAndPcSync(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.notifications), 2)
         self.assertIn("Revisi Profit Otomatis", self.notifications[1])
 
+    async def test_sync_min_date_blocks_previous_month_itemku_and_u7buy(self) -> None:
+        # Start 1 Desember 2026 -> semua tanggal & bulan November wajib diblokir
+        self.assertEqual(
+            build_target_dates(date(2026, 12, 1), lookback_days=3, min_date="2026-12-01"),
+            [],
+        )
+        self.assertEqual(
+            build_target_dates(date(2026, 12, 2), lookback_days=3, min_date="2026-12-01"),
+            ["2026-12-01"],
+        )
+        self.assertEqual(
+            build_target_dates(date(2026, 12, 1), single_date="2026-11-30", min_date="2026-12-01"),
+            [],
+        )
+        self.assertEqual(
+            build_u7buy_months(date(2026, 12, 10), ["2026-12-09"], min_date="2026-12-01"),
+            ["2026-12"],
+        )
+        # Masuk Januari 2027 -> Desember 2026 tetap ikut supaya revisi U7BUY Des tetap ter-sync
+        self.assertEqual(
+            build_u7buy_months(date(2027, 1, 5), ["2027-01-04"], min_date="2026-12-01"),
+            ["2026-12", "2027-01"],
+        )
+
+        # Pastikan run_sync dengan tanggal & bulan terfilter tidak mengirim apa pun ke VPS
+        vps_url = f"http://127.0.0.1:{self.webhook.bound_port}"
+        self.dashboard_summary["2026-11"] = {
+            "u7buy": {
+                "orders": 34,
+                "usdRate": 18460,
+                "profit": 612_780,
+                "missingCost": 0,
+                "missingRate": 0,
+            }
+        }
+        res = await asyncio.to_thread(
+            run_sync,
+            dashboard_base_url=self.dashboard.base_url,
+            vps_sync_url=vps_url,
+            secret=self.config.sync_api_secret,
+            target_dates=build_target_dates(
+                date(2026, 12, 1), lookback_days=3, min_date="2026-12-01"
+            ),
+            u7buy_months=build_u7buy_months(
+                date(2026, 12, 1), [], min_date="2026-12-01"
+            ),
+        )
+        self.assertEqual(res, [])
+        self.assertEqual(len(self.sheets.rows), 0)
+        self.assertEqual(len(self.notifications), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -52,15 +52,27 @@ def get_setting(name: str, env_values: dict[str, str], default: str = "") -> str
     return (os.environ.get(name) or env_values.get(name) or default).strip()
 
 
+def parse_min_date(raw: str | None) -> date | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    return date.fromisoformat(text)
+
+
 def build_target_dates(
     today: date,
     *,
     single_date: str | None = None,
     lookback_days: int = 3,
     include_today: bool = False,
+    min_date: str | None = None,
 ) -> list[str]:
+    floor = parse_min_date(min_date)
     if single_date:
-        return [date.fromisoformat(single_date).isoformat()]
+        target = date.fromisoformat(single_date)
+        if floor is not None and target < floor:
+            return []
+        return [target.isoformat()]
 
     end_day = today if include_today else today - timedelta(days=1)
     days_count = max(1, lookback_days)
@@ -68,7 +80,8 @@ def build_target_dates(
     result: list[str] = []
     cur = start_day
     while cur <= end_day:
-        result.append(cur.isoformat())
+        if floor is None or cur >= floor:
+            result.append(cur.isoformat())
         cur += timedelta(days=1)
     return result
 
@@ -78,14 +91,23 @@ def build_u7buy_months(
     target_dates: list[str],
     *,
     single_date: str | None = None,
+    min_date: str | None = None,
 ) -> list[str]:
+    floor = parse_min_date(min_date)
+    min_month = floor.strftime("%Y-%m") if floor is not None else None
+
     if single_date:
-        return [date.fromisoformat(single_date).isoformat()[:7]]
+        ym = date.fromisoformat(single_date).isoformat()[:7]
+        if min_month is not None and ym < min_month:
+            return []
+        return [ym]
 
     prev_month = (today.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
     cur_month = today.strftime("%Y-%m")
     months = {prev_month, cur_month}
     months.update(d[:7] for d in target_dates)
+    if min_month is not None:
+        months = {m for m in months if m >= min_month}
     return sorted(months)
 
 
@@ -281,7 +303,8 @@ def run_sync(
     results: list[dict] = []
 
     if not items:
-        print(f"[SYNC] Tidak ada profit > 0 untuk tanggal: {', '.join(target_dates)}")
+        scope = ", ".join(target_dates) if target_dates else "(tidak ada tanggal target)"
+        print(f"[SYNC] Tidak ada profit > 0 untuk dikirim (tanggal: {scope})")
         return results
 
     for item in items:
@@ -321,6 +344,7 @@ def main(argv: list[str] | None = None) -> int:
     vps_url = get_setting("VPS_SYNC_URL", env_values)
     secret = get_setting("SYNC_API_SECRET", env_values)
     lookback = args.days or int(get_setting("LOOKBACK_DAYS", env_values, "3") or "3")
+    min_date = get_setting("SYNC_MIN_DATE", env_values) or None
 
     if not args.dry_run and (not vps_url or not secret):
         print(
@@ -336,9 +360,12 @@ def main(argv: list[str] | None = None) -> int:
         single_date=args.date,
         lookback_days=lookback,
         include_today=args.include_today,
+        min_date=min_date,
     )
 
-    u7buy_months = build_u7buy_months(today, target_dates, single_date=args.date)
+    u7buy_months = build_u7buy_months(
+        today, target_dates, single_date=args.date, min_date=min_date
+    )
 
     try:
         run_sync(
