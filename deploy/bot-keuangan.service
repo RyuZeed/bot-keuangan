@@ -1,0 +1,17 @@
+[Unit]
+Description=Bot Keuangan Telegram (Google Sheets + SQLite)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Ganti User & WorkingDirectory sesuai akun dan lokasi folder di VPS kamu
+User=root
+WorkingDirectory=/opt/bot-keuangan
+ExecStart=/opt/bot-keuangan/.venv/bin/python main.py
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

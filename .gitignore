@@ -1,0 +1,22 @@
+# Rahasia & konfigurasi lokal (JANGAN pernah di-commit!)
+.env
+.env.*
+!.env.example
+credentials.json
+*service-account*.json
+*.pem
+
+# Database & backup lokal
+data/
+*.db
+*.sqlite
+*.sqlite3
+*.csv
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.log
