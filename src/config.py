@@ -23,6 +23,13 @@ class Config:
     daily_summary_time: time
     daily_summary_chat_ids: tuple[int, ...]
     sync_retry_interval_seconds: int
+    sync_webhook_host: str = "127.0.0.1"
+    sync_webhook_port: int = 0
+    sync_api_secret: str = ""
+
+    @property
+    def sync_webhook_enabled(self) -> bool:
+        return bool(self.sync_webhook_port > 0 and self.sync_api_secret)
 
     @property
     def google_sheets_enabled(self) -> bool:
@@ -130,6 +137,21 @@ def load_config(env_path: str | Path | None = None) -> Config:
 
     db_path = Path(os.getenv("DATABASE_PATH", "data/keuangan.db").strip() or "data/keuangan.db")
 
+    webhook_host = os.getenv("SYNC_WEBHOOK_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    webhook_port_raw = os.getenv("SYNC_WEBHOOK_PORT", "0").strip() or "0"
+    try:
+        webhook_port = int(webhook_port_raw)
+        if webhook_port < 0 or webhook_port > 65535:
+            raise ValueError
+    except ValueError as exc:
+        raise ValueError("SYNC_WEBHOOK_PORT harus angka port 0-65535.") from exc
+
+    sync_api_secret = os.getenv("SYNC_API_SECRET", "").strip()
+    if webhook_port > 0 and not sync_api_secret:
+        raise ValueError(
+            "SYNC_API_SECRET wajib diisi jika SYNC_WEBHOOK_PORT aktif."
+        )
+
     return Config(
         telegram_bot_token=token,
         allowed_users=allowed_users,
@@ -142,4 +164,7 @@ def load_config(env_path: str | Path | None = None) -> Config:
         daily_summary_time=summary_time,
         daily_summary_chat_ids=summary_chat_ids,
         sync_retry_interval_seconds=retry_seconds,
+        sync_webhook_host=webhook_host,
+        sync_webhook_port=webhook_port,
+        sync_api_secret=sync_api_secret,
     )

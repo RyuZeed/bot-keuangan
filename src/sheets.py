@@ -26,6 +26,8 @@ class SheetBackend(Protocol):
 
     def append_transaction(self, tx: Transaction) -> None: ...
 
+    def update_transaction(self, old_tx: Transaction, new_tx: Transaction) -> bool: ...
+
     def delete_transaction(self, tx: Transaction) -> bool: ...
 
 
@@ -82,20 +84,8 @@ class SheetsSync:
             ws = self._connect()
             ws.append_row(row, value_input_option="USER_ENTERED")
 
-    def delete_transaction(self, tx: Transaction) -> bool:
-        if not self.enabled:
-            return False
-
-        try:
-            ws = self._get_worksheet()
-            all_values = ws.get_all_values()
-        except Exception:
-            self._worksheet = None
-            ws = self._connect()
-            all_values = ws.get_all_values()
-
+    def _find_matching_row(self, all_values: list[list[str]], tx: Transaction) -> int | None:
         target_amount = str(tx.amount)
-        # Cari dari baris terbawah (paling baru) agar akurat
         start_idx = max(0, len(all_values) - 200)
         for row_num in range(len(all_values), start_idx, -1):
             row = all_values[row_num - 1]
@@ -110,7 +100,49 @@ class SheetsSync:
                 and row[4].strip() == tx.description
                 and row[5].strip() == tx.category
             ):
-                ws.delete_rows(row_num)
-                return True
+                return row_num
+        return None
+
+    def update_transaction(self, old_tx: Transaction, new_tx: Transaction) -> bool:
+        if not self.enabled:
+            return False
+
+        try:
+            ws = self._get_worksheet()
+            all_values = ws.get_all_values()
+        except Exception:
+            self._worksheet = None
+            ws = self._connect()
+            all_values = ws.get_all_values()
+
+        row_num = self._find_matching_row(all_values, old_tx)
+        if row_num is not None:
+            ws.update(
+                f"A{row_num}:F{row_num}",
+                [new_tx.to_sheet_row()],
+                value_input_option="USER_ENTERED",
+            )
+            return True
+
+        # Fallback: bila baris lama belum ada/dihapus manual di Sheet, tambah sebagai baris baru
+        ws.append_row(new_tx.to_sheet_row(), value_input_option="USER_ENTERED")
+        return False
+
+    def delete_transaction(self, tx: Transaction) -> bool:
+        if not self.enabled:
+            return False
+
+        try:
+            ws = self._get_worksheet()
+            all_values = ws.get_all_values()
+        except Exception:
+            self._worksheet = None
+            ws = self._connect()
+            all_values = ws.get_all_values()
+
+        row_num = self._find_matching_row(all_values, tx)
+        if row_num is not None:
+            ws.delete_rows(row_num)
+            return True
 
         return False

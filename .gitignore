@@ -2,6 +2,8 @@
 .env
 .env.*
 !.env.example
+!.env.pc.example
+pc_sync/.env.pc
 credentials.json
 *service-account*.json
 *.pem

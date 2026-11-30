@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
+from datetime import date, timedelta
 from pathlib import Path
 
 from src.parser import TX_EXPENSE, TX_INCOME
@@ -20,6 +21,7 @@ class Transaction:
     category: str
     sheet_synced: bool
     sheet_sync_error: str
+    external_key: str | None = None
 
     def to_sheet_row(self) -> list[str | int]:
         """6 kolom kompatibel dengan Google Sheet repo lama."""
@@ -76,10 +78,20 @@ class Database:
                     category TEXT NOT NULL,
                     sheet_synced INTEGER NOT NULL DEFAULT 0,
                     sheet_sync_error TEXT NOT NULL DEFAULT '',
-                    deleted_at TEXT DEFAULT NULL
+                    deleted_at TEXT DEFAULT NULL,
+                    external_key TEXT DEFAULT NULL
                 )
                 """
             )
+            # Migrasi aman untuk DB lama yang belum punya kolom external_key
+            cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(transactions)").fetchall()
+            }
+            if "external_key" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE transactions ADD COLUMN external_key TEXT DEFAULT NULL"
+                )
             self._conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_tx_date_active
@@ -92,6 +104,13 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_tx_unsynced
                 ON transactions (sheet_synced, id)
                 WHERE deleted_at IS NULL
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_tx_external_key_active
+                ON transactions (external_key)
+                WHERE deleted_at IS NULL AND external_key IS NOT NULL
                 """
             )
 
@@ -112,6 +131,7 @@ class Database:
             category=str(row["category"]),
             sheet_synced=bool(row["sheet_synced"]),
             sheet_sync_error=str(row["sheet_sync_error"] or ""),
+            external_key=str(row["external_key"]) if row["external_key"] else None,
         )
 
     def add_transaction(
@@ -125,15 +145,16 @@ class Database:
         amount: int,
         description: str,
         category: str,
+        external_key: str | None = None,
     ) -> Transaction:
         with self._conn:
             cursor = self._conn.execute(
                 """
                 INSERT INTO transactions (
                     created_at, tx_date, user_id, user_name,
-                    tx_type, amount, description, category
+                    tx_type, amount, description, category, external_key
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     created_at,
@@ -144,6 +165,7 @@ class Database:
                     amount,
                     description,
                     category,
+                    external_key,
                 ),
             )
             tx_id = int(cursor.lastrowid)
@@ -151,6 +173,82 @@ class Database:
         tx = self.get_by_id(tx_id)
         assert tx is not None
         return tx
+
+    def get_by_external_key(self, external_key: str) -> Transaction | None:
+        row = self._conn.execute(
+            """
+            SELECT * FROM transactions
+            WHERE external_key = ? AND deleted_at IS NULL
+            """,
+            (external_key,),
+        ).fetchone()
+        return self._row_to_tx(row) if row else None
+
+    def upsert_external_transaction(
+        self,
+        *,
+        external_key: str,
+        created_at: str,
+        tx_date: str,
+        user_id: int,
+        user_name: str,
+        tx_type: str,
+        amount: int,
+        description: str,
+        category: str,
+    ) -> tuple[str, Transaction, Transaction | None]:
+        """Simpan atau perbarui transaksi otomatis berdasarkan external_key (anti-dobel).
+
+        Return: (status, tx_terbaru, tx_lama_bila_updated)
+        status in {'created', 'unchanged', 'updated'}
+        """
+        existing = self.get_by_external_key(external_key)
+        if existing is None:
+            created = self.add_transaction(
+                created_at=created_at,
+                tx_date=tx_date,
+                user_id=user_id,
+                user_name=user_name,
+                tx_type=tx_type,
+                amount=amount,
+                description=description,
+                category=category,
+                external_key=external_key,
+            )
+            return "created", created, None
+
+        if (
+            existing.tx_date == tx_date
+            and existing.tx_type == tx_type
+            and existing.amount == amount
+            and existing.description == description
+            and existing.category == category
+        ):
+            return "unchanged", existing, None
+
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE transactions
+                SET created_at = ?, tx_date = ?, user_name = ?,
+                    tx_type = ?, amount = ?, description = ?, category = ?,
+                    sheet_synced = 0, sheet_sync_error = ''
+                WHERE id = ?
+                """,
+                (
+                    created_at,
+                    tx_date,
+                    user_name,
+                    tx_type,
+                    amount,
+                    description,
+                    category,
+                    existing.id,
+                ),
+            )
+        updated = self.get_by_id(existing.id)
+        assert updated is not None
+        return "updated", updated, existing
 
     def get_by_id(self, tx_id: int) -> Transaction | None:
         row = self._conn.execute(
@@ -305,3 +403,27 @@ class Database:
             expense_by_category=tuple(expense_cats),
             income_by_category=tuple(income_cats),
         )
+
+    def get_missing_profit_dates(self, start_date: str, end_date: str) -> list[str]:
+        rows = self._conn.execute(
+            """
+            SELECT DISTINCT tx_date FROM transactions
+            WHERE deleted_at IS NULL
+              AND tx_type = ?
+              AND category = 'profit'
+              AND tx_date >= ?
+              AND tx_date <= ?
+            """,
+            (TX_INCOME, start_date, end_date),
+        ).fetchall()
+        present = {str(row["tx_date"]) for row in rows}
+
+        cur = date.fromisoformat(start_date)
+        end = date.fromisoformat(end_date)
+        missing: list[str] = []
+        while cur <= end:
+            iso = cur.isoformat()
+            if iso not in present:
+                missing.append(iso)
+            cur += timedelta(days=1)
+        return missing

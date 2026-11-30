@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import calendar
 import csv
 import io
 import logging
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from telegram import BotCommand, Update
 from telegram.ext import (
@@ -17,10 +18,14 @@ from telegram.ext import (
 )
 
 from src.config import Config
-from src.database import Database, Transaction
+from src.database import Database, PeriodSummary, Transaction
+from src.date_parser import extract_date_from_text, parse_month_arg, parse_single_date_arg
 from src.formatter import (
+    format_auto_profit_notification,
     format_help,
+    format_missing_profit_dates,
     format_parse_errors,
+    format_profit_impact_block,
     format_recent_transactions,
     format_rupiah,
     format_saved_transactions,
@@ -28,8 +33,20 @@ from src.formatter import (
 )
 from src.parser import TX_INCOME, parse_amount, parse_message
 from src.sheets import SheetBackend
+from src.webhook import ProfitWebhookServer
 
 logger = logging.getLogger(__name__)
+
+
+def _month_bounds(year: int, month: int) -> tuple[str, str, str]:
+    last_day = calendar.monthrange(year, month)[1]
+    ym = f"{year:04d}-{month:02d}"
+    return ym, f"{ym}-01", f"{ym}-{last_day:02d}"
+
+
+def _month_bounds_from_iso(tx_date: str) -> tuple[str, str, str]:
+    year, month = int(tx_date[0:4]), int(tx_date[5:7])
+    return _month_bounds(year, month)
 
 
 class FinanceBotService:
@@ -73,16 +90,37 @@ class FinanceBotService:
             updated = self.db.get_by_id(tx.id)
             return updated or tx
 
+    async def _sync_updated_transaction(
+        self, old_tx: Transaction, new_tx: Transaction
+    ) -> Transaction:
+        if not self.sheets_enabled or self.sheets is None:
+            return new_tx
+
+        async with self._sync_lock:
+            try:
+                if old_tx.sheet_synced:
+                    await asyncio.to_thread(self.sheets.update_transaction, old_tx, new_tx)
+                else:
+                    await asyncio.to_thread(self.sheets.append_transaction, new_tx)
+            except Exception as exc:
+                logger.warning("Gagal update transaksi #%s di Google Sheets: %s", new_tx.id, exc)
+                self.db.mark_sync_error(new_tx.id, str(exc))
+                updated = self.db.get_by_id(new_tx.id)
+                return updated or new_tx
+
+            self.db.mark_synced(new_tx.id)
+            updated = self.db.get_by_id(new_tx.id)
+            return updated or new_tx
+
     async def sync_pending(self) -> tuple[int, int]:
         """Kirim ulang transaksi yang belum masuk Google Sheets.
 
-        Return: (berhasil_disync, masih_gagal)
+        Return: (berhasil_disync, masih_tersisa)
         """
         if not self.sheets_enabled or self.sheets is None:
             return 0, 0
 
         synced = 0
-        failed = 0
         async with self._sync_lock:
             pending = self.db.get_unsynced(limit=50)
             for tx in pending:
@@ -91,8 +129,6 @@ class FinanceBotService:
                 except Exception as exc:
                     logger.warning("Retry sync #%s gagal: %s", tx.id, exc)
                     self.db.mark_sync_error(tx.id, str(exc))
-                    failed += 1
-                    # Hentikan batch bila koneksi Google Sheets sedang bermasalah
                     break
                 else:
                     self.db.mark_synced(tx.id)
@@ -100,6 +136,24 @@ class FinanceBotService:
 
         remaining = self.db.count_unsynced()
         return synced, remaining
+
+    def _build_profit_recap_block(self, txs: list[Transaction]) -> str:
+        income_txs = [tx for tx in txs if tx.tx_type == TX_INCOME]
+        if not income_txs:
+            return ""
+
+        unique_dates = list(dict.fromkeys(tx.tx_date for tx in income_txs))
+        unique_months = list(dict.fromkeys(tx.tx_date[:7] for tx in income_txs))
+
+        day_summaries: list[tuple[str, PeriodSummary]] = [
+            (d, self.db.get_summary(d, d)) for d in unique_dates
+        ]
+        month_summaries: list[tuple[str, PeriodSummary]] = []
+        for ym in unique_months:
+            _, start_d, end_d = _month_bounds_from_iso(f"{ym}-01")
+            month_summaries.append((ym, self.db.get_summary(start_d, end_d)))
+
+        return format_profit_impact_block(day_summaries, month_summaries)
 
     async def record_message(
         self,
@@ -109,20 +163,26 @@ class FinanceBotService:
         text: str,
         current_time: datetime | None = None,
     ) -> str:
-        parsed = parse_message(text)
+        now = current_time or self.now()
+        today = now.date()
+
+        parsed = parse_message(text, today=today)
         if parsed.errors:
             is_multiline = (len(parsed.items) + len(parsed.errors)) > 1
             return format_parse_errors(parsed.errors, is_multiline=is_multiline)
 
         if not parsed.items:
-            return "Pesan kosong. Contoh catat: kopi 15k"
-
-        now = current_time or self.now()
-        created_at = now.strftime("%Y-%m-%d %H:%M:%S")
-        tx_date = now.strftime("%Y-%m-%d")
+            return "Pesan kosong. Contoh catat: kopi 15k atau profit tanggal 29 400k"
 
         saved: list[Transaction] = []
         for item in parsed.items:
+            target_date = item.tx_date or today
+            tx_date = target_date.isoformat()
+            if target_date == today:
+                created_at = now.strftime("%Y-%m-%d %H:%M:%S")
+            else:
+                created_at = f"{tx_date} 23:59:00"
+
             tx = self.db.add_transaction(
                 created_at=created_at,
                 tx_date=tx_date,
@@ -136,7 +196,10 @@ class FinanceBotService:
             tx = await self._sync_transaction(tx)
             saved.append(tx)
 
-        return format_saved_transactions(saved, sheets_enabled=self.sheets_enabled)
+        recap_block = self._build_profit_recap_block(saved)
+        return format_saved_transactions(
+            saved, sheets_enabled=self.sheets_enabled, profit_recap_block=recap_block
+        )
 
     async def record_profit(
         self,
@@ -150,50 +213,69 @@ class FinanceBotService:
             return (
                 "Cara pakai:\n"
                 "• /profit 500k (catat profit hari ini)\n"
-                "• /profit kemarin 500k (catat profit tanggal kemarin)\n"
-                "• /profit 500k u7buy (dengan catatan tambahan)"
+                "• /profit kemarin 500k (tanggal kemarin)\n"
+                "• /profit tanggal 29 400k (tanggal bebas)\n"
+                "• /profit 29/11 400k u7buy (dengan catatan)\n"
+                "Atau langsung ketik santai tanpa slash: profit tanggal 29 kemaren 400k"
             )
 
         now = current_time or self.now()
-        target_tokens = list(args)
-        is_yesterday = False
-
-        if target_tokens[0].lower() in {"kemarin", "yesterday"}:
-            is_yesterday = True
-            target_tokens = target_tokens[1:]
-
-        if not target_tokens:
-            return "Nominal profitnya belum diisi. Contoh: /profit kemarin 500k"
-
-        # Gabungkan "Rp 500k" bila terpisah spasi
-        if target_tokens[0].lower() in {"rp", "rp."} and len(target_tokens) >= 2:
-            amount_token = f"Rp{target_tokens[1]}"
-            note_tokens = target_tokens[2:]
-        else:
-            amount_token = target_tokens[0]
-            note_tokens = target_tokens[1:]
+        today = now.date()
+        raw_text = " ".join(args).strip()
 
         try:
-            amount, has_unit = parse_amount(amount_token)
+            target_date, rest = extract_date_from_text(raw_text, today)
         except ValueError as exc:
-            return f"Nominal profit tidak valid: {exc}\nContoh: /profit 500k"
+            return f"{exc}\nContoh: /profit tanggal 29 400k"
+
+        if not rest:
+            return "Nominal profitnya belum diisi. Contoh: /profit tanggal 29 400k"
+
+        tokens = rest.split()
+        # Gabungkan "Rp 500k" bila terpisah spasi
+        merged: list[str] = []
+        i = 0
+        while i < len(tokens):
+            if tokens[i].lower() in {"rp", "rp."} and i + 1 < len(tokens):
+                merged.append(f"Rp{tokens[i + 1]}")
+                i += 2
+            else:
+                merged.append(tokens[i])
+                i += 1
+
+        amount: int | None = None
+        has_unit = False
+        note_tokens: list[str] = []
+
+        # Cek nominal di token pertama atau terakhir
+        first_err: ValueError | None = None
+        try:
+            amount, has_unit = parse_amount(merged[0])
+            note_tokens = merged[1:]
+        except ValueError as exc:
+            first_err = exc
+            if len(merged) > 1:
+                try:
+                    amount, has_unit = parse_amount(merged[-1])
+                    note_tokens = merged[:-1]
+                except ValueError:
+                    pass
+
+        if amount is None:
+            return f"Nominal profit tidak valid: {first_err}\nContoh: /profit tanggal 29 400k"
 
         if not has_unit and amount < 100:
-            return (
-                f"Nominal Rp{amount} kelihatan terlalu kecil — "
-                f"maksudnya /profit {'kemarin ' if is_yesterday else ''}{amount}k?"
-            )
+            return f"Nominal Rp{amount} kelihatan terlalu kecil — maksudnya {amount}k?"
 
         note = " ".join(note_tokens).strip()
         description = f"Profit harian ({note})" if note else "Profit harian"
 
-        if is_yesterday:
-            target_dt = now - timedelta(days=1)
-            tx_date = target_dt.strftime("%Y-%m-%d")
-            created_at = f"{tx_date} 23:59:00"
-        else:
-            tx_date = now.strftime("%Y-%m-%d")
+        resolved_date = target_date or today
+        tx_date = resolved_date.isoformat()
+        if resolved_date == today:
             created_at = now.strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            created_at = f"{tx_date} 23:59:00"
 
         tx = self.db.add_transaction(
             created_at=created_at,
@@ -206,7 +288,58 @@ class FinanceBotService:
             category="profit",
         )
         tx = await self._sync_transaction(tx)
-        return format_saved_transactions([tx], sheets_enabled=self.sheets_enabled)
+        recap_block = self._build_profit_recap_block([tx])
+        return format_saved_transactions(
+            [tx], sheets_enabled=self.sheets_enabled, profit_recap_block=recap_block
+        )
+
+    async def ingest_external_profit(
+        self,
+        *,
+        source_key: str,
+        tx_date: str,
+        amount: int,
+        description: str,
+        notify: bool = True,
+    ) -> tuple[str, Transaction, PeriodSummary, str | None]:
+        """Terima profit otomatis dari dashboard (anti-dobel berdasarkan source_key)."""
+        created_at = f"{tx_date} 23:59:00"
+        status, tx, old_tx = self.db.upsert_external_transaction(
+            external_key=source_key,
+            created_at=created_at,
+            tx_date=tx_date,
+            user_id=0,
+            user_name="Dashboard",
+            tx_type=TX_INCOME,
+            amount=amount,
+            description=description,
+            category="profit",
+        )
+
+        _, month_start, month_end = _month_bounds_from_iso(tx_date)
+        month_summary = self.db.get_summary(month_start, month_end)
+
+        if status == "unchanged":
+            return status, tx, month_summary, None
+
+        if status == "created":
+            tx = await self._sync_transaction(tx)
+        elif status == "updated" and old_tx is not None:
+            tx = await self._sync_updated_transaction(old_tx, tx)
+
+        day_summary = self.db.get_summary(tx_date, tx_date)
+        notif_text = None
+        if notify:
+            notif_text = format_auto_profit_notification(
+                status,
+                tx,
+                old_tx,
+                day_summary,
+                month_summary,
+                sheets_enabled=self.sheets_enabled,
+            )
+
+        return status, tx, month_summary, notif_text
 
     async def _delete_tx(self, tx: Transaction, now: datetime) -> str:
         deleted = self.db.delete_transaction(
@@ -266,7 +399,9 @@ class FinanceBotService:
         now = current_time or self.now()
         today = now.strftime("%Y-%m-%d")
         summary = self.db.get_summary(today, today)
-        return format_summary("Rekap Hari Ini", summary)
+        ym, m_start, m_end = _month_bounds_from_iso(today)
+        month_sum = self.db.get_summary(m_start, m_end)
+        return format_summary("Rekap Hari Ini", summary, month_summary=(ym, month_sum))
 
     def get_yesterday_summary(
         self,
@@ -275,8 +410,16 @@ class FinanceBotService:
         include_profit_reminder: bool = False,
     ) -> str:
         now = current_time or self.now()
-        yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+        yesterday_date = now.date() - timedelta(days=1)
+        yesterday = yesterday_date.isoformat()
         summary = self.db.get_summary(yesterday, yesterday)
+        ym, m_start, m_end = _month_bounds_from_iso(yesterday)
+        month_sum = self.db.get_summary(m_start, m_end)
+
+        missing = None
+        if include_profit_reminder:
+            missing = self.db.get_missing_profit_dates(m_start, yesterday)
+
         title = (
             "Rekap Harian Otomatis (Ganti Hari)"
             if include_profit_reminder
@@ -287,7 +430,24 @@ class FinanceBotService:
             summary,
             include_profit_reminder=include_profit_reminder,
             reminder_date_label=yesterday,
+            month_summary=(ym, month_sum),
+            missing_profit_dates=missing,
         )
+
+    def get_date_summary(
+        self, raw_arg: str = "", current_time: datetime | None = None
+    ) -> str:
+        now = current_time or self.now()
+        try:
+            target = parse_single_date_arg(raw_arg, now.date())
+        except ValueError as exc:
+            return str(exc)
+
+        iso = target.isoformat()
+        summary = self.db.get_summary(iso, iso)
+        ym, m_start, m_end = _month_bounds_from_iso(iso)
+        month_sum = self.db.get_summary(m_start, m_end)
+        return format_summary(f"Rekap Tanggal {iso}", summary, month_summary=(ym, month_sum))
 
     def get_week_summary(self, current_time: datetime | None = None) -> str:
         now = current_time or self.now()
@@ -296,12 +456,69 @@ class FinanceBotService:
         summary = self.db.get_summary(start_date, end_date)
         return format_summary("Rekap 7 Hari Terakhir", summary)
 
-    def get_month_summary(self, current_time: datetime | None = None) -> str:
+    def get_month_summary(
+        self, raw_arg: str = "", current_time: datetime | None = None
+    ) -> str:
         now = current_time or self.now()
-        start_date = now.strftime("%Y-%m-01")
-        end_date = now.strftime("%Y-%m-%d")
+        today = now.date()
+        try:
+            year, month = parse_month_arg(raw_arg, today)
+        except ValueError as exc:
+            return str(exc)
+
+        ym, start_date, end_date = _month_bounds(year, month)
         summary = self.db.get_summary(start_date, end_date)
-        return format_summary(f"Rekap Bulan {now.strftime('%Y-%m')}", summary)
+
+        # Cek tanggal yang belum ada profit sampai kemarin (jika bulan berjalan) atau akhir bulan (jika bulan lalu)
+        check_end_date: date
+        if (year, month) == (today.year, today.month):
+            check_end_date = today - timedelta(days=1)
+        elif (year, month) < (today.year, today.month):
+            check_end_date = date.fromisoformat(end_date)
+        else:
+            check_end_date = date.fromisoformat(start_date) - timedelta(days=1)
+
+        missing: list[str] | None = None
+        if check_end_date >= date.fromisoformat(start_date):
+            missing = self.db.get_missing_profit_dates(start_date, check_end_date.isoformat())
+
+        return format_summary(
+            f"Rekap Bulan {ym}", summary, missing_profit_dates=missing
+        )
+
+    def get_missing_profit_text(
+        self, raw_arg: str = "", current_time: datetime | None = None
+    ) -> str:
+        now = current_time or self.now()
+        today = now.date()
+
+        if raw_arg.strip():
+            try:
+                year, month = parse_month_arg(raw_arg, today)
+            except ValueError as exc:
+                return str(exc)
+            ym, start_date, end_date = _month_bounds(year, month)
+            check_end = (
+                (today - timedelta(days=1)).isoformat()
+                if (year, month) == (today.year, today.month)
+                else end_date
+            )
+            if check_end < start_date:
+                return f"Belum ada tanggal lewat di bulan {ym}."
+            missing = self.db.get_missing_profit_dates(start_date, check_end)
+            return format_missing_profit_dates(missing, f"bulan {ym}")
+
+        # Default: jika hari ini tanggal 1, cek bulan lalu penuh; selain itu cek tgl 1 s/d kemarin bulan ini
+        if today.day == 1:
+            prev_day = today - timedelta(days=1)
+            ym, start_date, end_date = _month_bounds(prev_day.year, prev_day.month)
+            missing = self.db.get_missing_profit_dates(start_date, end_date)
+            return format_missing_profit_dates(missing, f"bulan {ym}")
+
+        ym, start_date, _ = _month_bounds(today.year, today.month)
+        yesterday = (today - timedelta(days=1)).isoformat()
+        missing = self.db.get_missing_profit_dates(start_date, yesterday)
+        return format_missing_profit_dates(missing, f"bulan {ym} s/d {yesterday}")
 
     def get_recent_text(self, limit: int = 5) -> str:
         recent = self.db.get_recent(limit=limit)
@@ -315,6 +532,10 @@ class FinanceBotService:
             start_date = "0000-01-01"
             end_date = "9999-12-31"
             filename = f"keuangan-semua-{now.strftime('%Y%m%d')}.csv"
+        elif scope.lower() in {"lalu", "kemarin", "sebelumnya"}:
+            year, month = parse_month_arg("lalu", now.date())
+            ym, start_date, end_date = _month_bounds(year, month)
+            filename = f"keuangan-{ym}.csv"
         else:
             start_date = now.strftime("%Y-%m-01")
             end_date = now.strftime("%Y-%m-%d")
@@ -337,7 +558,6 @@ class FinanceBotService:
                     tx.category,
                 ]
             )
-        # UTF-8 dengan BOM supaya rapi saat dibuka di Microsoft Excel
         return filename, buf.getvalue().encode("utf-8-sig"), len(txs)
 
 
@@ -347,6 +567,7 @@ def build_application(
     sheets: SheetBackend | None = None,
 ) -> tuple[Application, FinanceBotService]:
     service = FinanceBotService(config=config, db=db, sheets=sheets)
+    webhook_holder: dict[str, ProfitWebhookServer | None] = {"server": None}
 
     async def _guard(update: Update) -> tuple[int, str] | None:
         user = update.effective_user
@@ -384,6 +605,12 @@ def build_application(
             return
         await update.message.reply_text(service.get_yesterday_summary())
 
+    async def cmd_tgl(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if await _guard(update) is None or update.message is None:
+            return
+        raw_arg = " ".join(context.args or [])
+        await update.message.reply_text(service.get_date_summary(raw_arg))
+
     async def cmd_minggu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if await _guard(update) is None or update.message is None:
             return
@@ -392,7 +619,14 @@ def build_application(
     async def cmd_bulan(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if await _guard(update) is None or update.message is None:
             return
-        await update.message.reply_text(service.get_month_summary())
+        raw_arg = " ".join(context.args or [])
+        await update.message.reply_text(service.get_month_summary(raw_arg))
+
+    async def cmd_belum(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if await _guard(update) is None or update.message is None:
+            return
+        raw_arg = " ".join(context.args or [])
+        await update.message.reply_text(service.get_missing_profit_text(raw_arg))
 
     async def cmd_terakhir(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if await _guard(update) is None or update.message is None:
@@ -465,13 +699,16 @@ def build_application(
         )
         await update.message.reply_text(reply)
 
-    async def daily_summary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-        text = service.get_yesterday_summary(include_profit_reminder=True)
+    async def _broadcast(bot, text: str) -> None:
         for chat_id in config.daily_summary_chat_ids:
             try:
-                await context.bot.send_message(chat_id=chat_id, text=text)
+                await bot.send_message(chat_id=chat_id, text=text)
             except Exception as exc:
-                logger.warning("Gagal kirim rekap harian ke %s: %s", chat_id, exc)
+                logger.warning("Gagal kirim pesan Telegram ke %s: %s", chat_id, exc)
+
+    async def daily_summary_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+        text = service.get_yesterday_summary(include_profit_reminder=True)
+        await _broadcast(context.bot, text)
 
     async def sync_retry_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         if not service.sheets_enabled:
@@ -483,11 +720,13 @@ def build_application(
     async def post_init(application: Application) -> None:
         await application.bot.set_my_commands(
             [
-                BotCommand("hari", "Rekap pengeluaran & profit hari ini"),
+                BotCommand("hari", "Rekap hari ini + sisa bulan"),
                 BotCommand("kemarin", "Rekap kemarin"),
+                BotCommand("tgl", "Rekap tanggal tertentu (mis. /tgl 29)"),
                 BotCommand("minggu", "Rekap 7 hari terakhir"),
-                BotCommand("bulan", "Rekap bulan ini"),
-                BotCommand("profit", "Catat profit harian (contoh: /profit 500k)"),
+                BotCommand("bulan", "Rekap bulan ini (atau /bulan lalu)"),
+                BotCommand("belum", "Cek tanggal yang belum ada profit"),
+                BotCommand("profit", "Catat profit bebas tanggal"),
                 BotCommand("terakhir", "Lihat 5 catatan terakhir"),
                 BotCommand("undo", "Batalkan catatan terakhir"),
                 BotCommand("hapus", "Hapus catatan berdasarkan ID"),
@@ -497,17 +736,48 @@ def build_application(
             ]
         )
 
+        if config.sync_webhook_enabled:
+            loop = asyncio.get_running_loop()
+
+            async def _notify_webhook(text: str) -> None:
+                await _broadcast(application.bot, text)
+
+            server = ProfitWebhookServer(
+                host=config.sync_webhook_host,
+                port=config.sync_webhook_port,
+                secret=config.sync_api_secret,
+                service=service,
+                loop=loop,
+                notify_callback=_notify_webhook,
+            )
+            server.start()
+            webhook_holder["server"] = server
+
+    async def post_shutdown(application: Application) -> None:
+        server = webhook_holder.get("server")
+        if server is not None:
+            server.stop()
+            webhook_holder["server"] = None
+
     async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         logger.exception("Error saat memproses update: %s", context.error)
 
-    app = ApplicationBuilder().token(config.telegram_bot_token).post_init(post_init).build()
+    app = (
+        ApplicationBuilder()
+        .token(config.telegram_bot_token)
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
+        .build()
+    )
 
     app.add_handler(CommandHandler(["start", "help"], cmd_start))
     app.add_handler(CommandHandler("profit", cmd_profit))
     app.add_handler(CommandHandler("hari", cmd_hari))
     app.add_handler(CommandHandler("kemarin", cmd_kemarin))
+    app.add_handler(CommandHandler(["tgl", "tanggal"], cmd_tgl))
     app.add_handler(CommandHandler("minggu", cmd_minggu))
     app.add_handler(CommandHandler("bulan", cmd_bulan))
+    app.add_handler(CommandHandler("belum", cmd_belum))
     app.add_handler(CommandHandler("terakhir", cmd_terakhir))
     app.add_handler(CommandHandler("undo", cmd_undo))
     app.add_handler(CommandHandler("hapus", cmd_hapus))

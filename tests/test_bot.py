@@ -28,6 +28,17 @@ class FakeSheets:
             raise ConnectionError("Google Sheets sedang offline")
         self.rows.append(tx.to_sheet_row())
 
+    def update_transaction(self, old_tx: Transaction, new_tx: Transaction) -> bool:
+        if self.fail_next:
+            raise ConnectionError("Google Sheets sedang offline")
+        target = old_tx.to_sheet_row()
+        for idx in range(len(self.rows) - 1, -1, -1):
+            if self.rows[idx] == target:
+                self.rows[idx] = new_tx.to_sheet_row()
+                return True
+        self.rows.append(new_tx.to_sheet_row())
+        return False
+
     def delete_transaction(self, tx: Transaction) -> bool:
         target = tx.to_sheet_row()
         for idx in range(len(self.rows) - 1, -1, -1):
@@ -147,6 +158,51 @@ class TestFinanceBotService(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("+Rp475.000", after_msg)
         self.assertNotIn("belum tercatat", after_msg)
+
+    async def test_flexible_date_profit_shows_monthly_net_and_cross_month_rapel(self) -> None:
+        # Tanggal 29 ada pengeluaran 300k
+        nov29 = datetime(2026, 11, 29, 14, 0, 0, tzinfo=self.tz)
+        await self.service.record_message(
+            user_id=101, user_name="Rio", text="belanja bulanan 300k", current_time=nov29
+        )
+
+        # Tanggal 30 user ingat lalu ketik: profit tanggal 29 kemaren 400k
+        nov30 = datetime(2026, 11, 30, 10, 0, 0, tzinfo=self.tz)
+        reply = await self.service.record_message(
+            user_id=101,
+            user_name="Rio",
+            text="profit tanggal 29 kemaren 400k",
+            current_time=nov30,
+        )
+        self.assertIn("2026-11-29", reply)
+        self.assertIn("Sisa pendapatan bulan 2026-11: +Rp100.000", reply)
+
+        # Tanggal 1 Des user rapel profit tgl 30 (500k) dan tgl 1 (100k) sekaligus
+        dec1 = datetime(2026, 12, 1, 9, 0, 0, tzinfo=self.tz)
+        rapel = await self.service.record_message(
+            user_id=101,
+            user_name="Rio",
+            text="profit tanggal 30 500k\nprofit tanggal 1 100k",
+            current_time=dec1,
+        )
+        self.assertIn("[2026-11-30]", rapel)
+        self.assertIn("[2026-12-01]", rapel)
+        self.assertIn("Sisa pendapatan bulan 2026-11: +Rp600.000", rapel)
+        self.assertIn("Sisa pendapatan bulan 2026-12: +Rp100.000", rapel)
+
+        # Cek /bulan lalu & /tgl 30 & /belum
+        bulan_lalu = self.service.get_month_summary("lalu", current_time=dec1)
+        self.assertIn("Rekap Bulan 2026-11", bulan_lalu)
+        self.assertIn("+Rp600.000", bulan_lalu)
+
+        tgl_30 = self.service.get_date_summary("30", current_time=dec1)
+        self.assertIn("Rekap Tanggal 2026-11-30", tgl_30)
+        self.assertIn("Rp500.000", tgl_30)
+
+        belum = self.service.get_missing_profit_text(current_time=dec1)
+        self.assertIn("2026-11-28", belum)
+        self.assertNotIn("2026-11-29", belum)
+        self.assertNotIn("2026-11-30", belum)
 
     async def test_undo_and_delete_remove_from_db_and_sheets(self) -> None:
         now = datetime(2026, 11, 30, 16, 0, 0, tzinfo=self.tz)

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from src.categories import detect_category, looks_like_income
+from src.date_parser import extract_date_from_text
 
 TX_INCOME = "Pemasukan"
 TX_EXPENSE = "Pengeluaran"
@@ -34,6 +36,7 @@ class ParsedTransaction:
     amount: int
     description: str
     category: str
+    tx_date: date | None = None
 
 
 @dataclass(frozen=True)
@@ -112,14 +115,14 @@ def _try_parse_token(token: str) -> tuple[int, bool] | None:
         return None
 
 
-def parse_line(raw_line: str) -> ParsedTransaction:
-    """Parse 1 baris catatan transaksi.
+def parse_line(raw_line: str, *, today: date | None = None) -> ParsedTransaction:
+    """Parse 1 baris catatan transaksi (termasuk tanggal bebas jika disebutkan).
 
     Contoh yang didukung:
     - `- 20000 kopi`, `-20k kopi`, `+ 500k profit`
     - `kopi 15k`, `es kopi susu 22rb`, `indomaret 45.5rb`
-    - `15k kopi`, `Rp 25.000 ayam geprek`
-    - `profit 500k`, `profit harian 1.2jt`
+    - `profit tanggal 29 kemaren 400k`, `profit tanggal 30 500k`
+    - `bensin tanggal 29 30k`, `kopi 29/11 15k`
     """
     line = raw_line.strip()
     if not line:
@@ -140,6 +143,12 @@ def parse_line(raw_line: str) -> ParsedTransaction:
     if not line:
         raise ValueError("Nominal dan keterangan belum diisi.")
 
+    parsed_date: date | None = None
+    if today is not None:
+        parsed_date, line = extract_date_from_text(line, today)
+        if not line:
+            raise ValueError("Nominal belum diisi. Contoh: profit tanggal 29 400k")
+
     # Satukan "Rp 20.000" -> "Rp20.000" supaya dianggap 1 token nominal
     normalized = _RP_SPACE_RE.sub("Rp", line)
     tokens = normalized.split()
@@ -158,7 +167,7 @@ def parse_line(raw_line: str) -> ParsedTransaction:
             raise ValueError("Tidak ada nominal. Contoh: kopi 15k atau - 20000 kopi")
         if explicit_type is None:
             raise ValueError(
-                "Tulis keterangannya juga ya. Contoh: kopi 15k atau + 500k profit"
+                "Tulis keterangannya juga ya. Contoh: kopi 15k atau profit tanggal 29 400k"
             )
         amount, has_unit = first_parsed
         desc_tokens = []
@@ -203,7 +212,7 @@ def parse_line(raw_line: str) -> ParsedTransaction:
     else:
         tx_type = TX_EXPENSE
 
-    if not description:
+    if not description or (tx_type == TX_INCOME and description.lower() == "profit"):
         description = "Profit harian" if tx_type == TX_INCOME else "Pengeluaran"
 
     category = detect_category(description)
@@ -215,11 +224,12 @@ def parse_line(raw_line: str) -> ParsedTransaction:
         amount=amount,
         description=description,
         category=category,
+        tx_date=parsed_date,
     )
 
 
-def parse_message(text: str) -> ParseBatchResult:
-    """Parse satu pesan Telegram yang bisa berisi 1 atau banyak baris belanjaan."""
+def parse_message(text: str, *, today: date | None = None) -> ParseBatchResult:
+    """Parse satu pesan Telegram yang bisa berisi 1 atau banyak baris belanjaan/profit."""
     items: list[ParsedTransaction] = []
     errors: list[ParseLineError] = []
 
@@ -228,7 +238,7 @@ def parse_message(text: str) -> ParseBatchResult:
         if not stripped:
             continue
         try:
-            items.append(parse_line(stripped))
+            items.append(parse_line(stripped, today=today))
         except ValueError as exc:
             errors.append(
                 ParseLineError(line_number=idx, raw_line=stripped, reason=str(exc))
