@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from pc_sync.sync_itemku_profit import build_target_dates, run_sync
+from pc_sync.sync_itemku_profit import build_target_dates, build_u7buy_months, run_sync
 from src.bot import FinanceBotService
 from src.config import Config
 from src.database import Database
@@ -20,8 +20,13 @@ from tests.test_bot import FakeSheets
 
 
 class MockDashboardServer:
-    def __init__(self, month_data: dict[str, list[dict]]) -> None:
+    def __init__(
+        self,
+        month_data: dict[str, list[dict]],
+        month_summary: dict[str, dict] | None = None,
+    ) -> None:
         self.month_data = month_data
+        self.month_summary = month_summary if month_summary is not None else {}
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -32,6 +37,7 @@ class MockDashboardServer:
 
     def start(self) -> None:
         month_data = self.month_data
+        month_summary = self.month_summary
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
@@ -41,7 +47,10 @@ class MockDashboardServer:
                 if self.path.startswith("/api/bot/profit?month="):
                     ym = self.path.split("month=", 1)[1].split("&", 1)[0]
                     days = month_data.get(ym, [])
-                    body = json.dumps({"code": 200, "data": {"month": ym, "days": days}}).encode("utf-8")
+                    payload: dict = {"month": ym, "days": days}
+                    if ym in month_summary:
+                        payload["summary"] = month_summary[ym]
+                    body = json.dumps({"code": 200, "data": payload}).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
@@ -124,7 +133,8 @@ class TestWebhookAndPcSync(unittest.IsolatedAsyncioTestCase):
                 },
             ]
         }
-        self.dashboard = MockDashboardServer(self.dashboard_data)
+        self.dashboard_summary: dict[str, dict] = {}
+        self.dashboard = MockDashboardServer(self.dashboard_data, self.dashboard_summary)
         self.dashboard.start()
 
     async def asyncTearDown(self) -> None:
@@ -217,6 +227,93 @@ class TestWebhookAndPcSync(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.notifications), 3)
         self.assertIn("Revisi Profit Otomatis", self.notifications[2])
         self.assertIn("+Rp450.000", self.notifications[2])
+
+    async def test_pc_sync_u7buy_monthly_skip_create_dedup_and_update(self) -> None:
+        vps_url = f"http://127.0.0.1:{self.webhook.bound_port}"
+
+        # Tengah bulan Desember: cek bulan lalu (Nov) + bulan ini (Des)
+        months = build_u7buy_months(date(2026, 12, 10), ["2026-12-08", "2026-12-09"])
+        self.assertEqual(months, ["2026-11", "2026-12"])
+        self.assertEqual(
+            build_u7buy_months(date(2026, 12, 10), ["2026-11-29"], single_date="2026-11-29"),
+            ["2026-11"],
+        )
+
+        # 1. Kurs belum diisi & ada modal kosong -> harus di-skip (tidak kirim angka mentah)
+        self.dashboard_summary["2026-11"] = {
+            "u7buy": {
+                "orders": 34,
+                "usdRate": 18460,
+                "profit": 612_780,
+                "missingCost": 1,
+                "missingRate": 0,
+            }
+        }
+        self.dashboard_summary["2026-12"] = {
+            "u7buy": {
+                "orders": 2,
+                "usdRate": None,
+                "profit": None,
+                "missingCost": 0,
+                "missingRate": 0,
+            }
+        }
+        res_skip = await asyncio.to_thread(
+            run_sync,
+            dashboard_base_url=self.dashboard.base_url,
+            vps_sync_url=vps_url,
+            secret=self.config.sync_api_secret,
+            target_dates=["2026-12-09"],
+            u7buy_months=months,
+        )
+        self.assertEqual(res_skip, [])
+        self.assertEqual(len(self.sheets.rows), 0)
+
+        # 2. Modal lengkap untuk 2026-11 -> created 1 baris di tanggal akhir bulan (2026-11-30)
+        self.dashboard_summary["2026-11"]["u7buy"]["missingCost"] = 0
+        res1 = await asyncio.to_thread(
+            run_sync,
+            dashboard_base_url=self.dashboard.base_url,
+            vps_sync_url=vps_url,
+            secret=self.config.sync_api_secret,
+            target_dates=["2026-12-09"],
+            u7buy_months=months,
+        )
+        self.assertEqual([r["status"] for r in res1], ["created"])
+        self.assertEqual(res1[0]["date"], "2026-11-30")
+        self.assertEqual(res1[0]["amount"], 612_780)
+        self.assertEqual(len(self.sheets.rows), 1)
+        self.assertIn("Profit U7BUY 2026-11 (34 order, kurs Rp18.460)", self.notifications[0])
+
+        # 3. Sync ulang dengan angka sama -> unchanged, tidak dobel
+        res2 = await asyncio.to_thread(
+            run_sync,
+            dashboard_base_url=self.dashboard.base_url,
+            vps_sync_url=vps_url,
+            secret=self.config.sync_api_secret,
+            target_dates=["2026-12-09"],
+            u7buy_months=months,
+        )
+        self.assertEqual([r["status"] for r in res2], ["unchanged"])
+        self.assertEqual(len(self.sheets.rows), 1)
+        self.assertEqual(len(self.notifications), 1)
+
+        # 4. Update kurs/profit U7BUY 2026-11 -> updated in-place di baris yang sama
+        self.dashboard_summary["2026-11"]["u7buy"]["usdRate"] = 18500
+        self.dashboard_summary["2026-11"]["u7buy"]["profit"] = 624_200
+        res3 = await asyncio.to_thread(
+            run_sync,
+            dashboard_base_url=self.dashboard.base_url,
+            vps_sync_url=vps_url,
+            secret=self.config.sync_api_secret,
+            target_dates=["2026-12-09"],
+            u7buy_months=months,
+        )
+        self.assertEqual([r["status"] for r in res3], ["updated"])
+        self.assertEqual(len(self.sheets.rows), 1)
+        self.assertEqual(self.sheets.rows[0][3], 624_200)
+        self.assertEqual(len(self.notifications), 2)
+        self.assertIn("Revisi Profit Otomatis", self.notifications[1])
 
 
 if __name__ == "__main__":

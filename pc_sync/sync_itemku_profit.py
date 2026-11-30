@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import calendar
 import json
 import os
 import sys
@@ -72,6 +73,29 @@ def build_target_dates(
     return result
 
 
+def build_u7buy_months(
+    today: date,
+    target_dates: list[str],
+    *,
+    single_date: str | None = None,
+) -> list[str]:
+    if single_date:
+        return [date.fromisoformat(single_date).isoformat()[:7]]
+
+    prev_month = (today.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+    cur_month = today.strftime("%Y-%m")
+    months = {prev_month, cur_month}
+    months.update(d[:7] for d in target_dates)
+    return sorted(months)
+
+
+def month_end_iso(ym: str) -> str:
+    year_str, month_str = ym.split("-", 1)
+    year, month = int(year_str), int(month_str)
+    last_day = calendar.monthrange(year, month)[1]
+    return f"{year:04d}-{month:02d}-{last_day:02d}"
+
+
 def build_itemku_description(ps99_profit: int, bb_profit: int) -> str:
     parts: list[str] = []
     if ps99_profit != 0:
@@ -83,7 +107,18 @@ def build_itemku_description(ps99_profit: int, bb_profit: int) -> str:
     return "Profit Itemku"
 
 
-def fetch_dashboard_month(base_url: str, ym: str, timeout: int = 15) -> list[dict]:
+def build_u7buy_description(ym: str, orders: int, usd_rate: int | None) -> str:
+    details: list[str] = []
+    if orders > 0:
+        details.append(f"{orders} order")
+    if usd_rate and usd_rate > 0:
+        details.append(f"kurs {format_rp(usd_rate)}")
+    if details:
+        return f"Profit U7BUY {ym} ({', '.join(details)})"
+    return f"Profit U7BUY {ym}"
+
+
+def fetch_dashboard_month_data(base_url: str, ym: str, timeout: int = 15) -> dict:
     url = f"{base_url.rstrip('/')}/api/bot/profit?month={ym}"
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -93,16 +128,80 @@ def fetch_dashboard_month(base_url: str, ym: str, timeout: int = 15) -> list[dic
     days = data.get("days") if isinstance(data, dict) else None
     if not isinstance(days, list):
         raise ValueError(f"Format respons dashboard untuk {ym} tidak dikenali.")
-    return days
+    return data
+
+
+def fetch_dashboard_month(base_url: str, ym: str, timeout: int = 15) -> list[dict]:
+    return fetch_dashboard_month_data(base_url, ym, timeout=timeout)["days"]
+
+
+def collect_u7buy_sync_items(
+    month_payloads: dict[str, dict], months: list[str]
+) -> list[SyncItem]:
+    items: list[SyncItem] = []
+    for ym in months:
+        payload = month_payloads.get(ym)
+        if not isinstance(payload, dict):
+            continue
+        summary = payload.get("summary")
+        u7buy = summary.get("u7buy") if isinstance(summary, dict) else None
+        if not isinstance(u7buy, dict):
+            continue
+
+        raw_profit = u7buy.get("profit")
+        raw_rate = u7buy.get("usdRate")
+        if raw_profit is None or raw_rate is None:
+            continue
+
+        usd_rate = int(round(float(raw_rate)))
+        u7_profit = int(round(float(raw_profit)))
+        if usd_rate <= 0 or u7_profit <= 0:
+            continue
+
+        missing_cost = int(u7buy.get("missingCost", 0) or 0)
+        missing_rate = int(u7buy.get("missingRate", 0) or 0)
+        if missing_cost > 0 or missing_rate > 0:
+            print(
+                f"[SYNC] Skip Profit U7BUY {ym}: masih ada modal/rate belum lengkap "
+                f"(missingCost={missing_cost}, missingRate={missing_rate})"
+            )
+            continue
+
+        orders = int(u7buy.get("orders", 0) or 0)
+        tx_date = str(payload.get("endDay") or "").strip() or month_end_iso(ym)
+        items.append(
+            SyncItem(
+                day=tx_date,
+                itemku_profit=u7_profit,
+                ps99_profit=0,
+                bb_profit=0,
+                orders=orders,
+                description=build_u7buy_description(ym, orders, usd_rate),
+                source_key=f"dashboard_u7buy:{ym}",
+            )
+        )
+    return items
 
 
 def collect_sync_items(
-    dashboard_base_url: str, target_dates: list[str], *, timeout: int = 15
+    dashboard_base_url: str,
+    target_dates: list[str],
+    *,
+    u7buy_months: list[str] | None = None,
+    timeout: int = 15,
 ) -> list[SyncItem]:
-    months = list(dict.fromkeys(d[:7] for d in target_dates))
+    itemku_months = list(dict.fromkeys(d[:7] for d in target_dates))
+    resolved_u7_months = (
+        itemku_months if u7buy_months is None else list(dict.fromkeys(u7buy_months))
+    )
+    all_months = list(dict.fromkeys(itemku_months + resolved_u7_months))
+
+    month_payloads: dict[str, dict] = {}
     by_day: dict[str, dict] = {}
-    for ym in months:
-        for row in fetch_dashboard_month(dashboard_base_url, ym, timeout=timeout):
+    for ym in all_months:
+        payload = fetch_dashboard_month_data(dashboard_base_url, ym, timeout=timeout)
+        month_payloads[ym] = payload
+        for row in payload["days"]:
             day_str = str(row.get("day", "")).strip()
             if day_str:
                 by_day[day_str] = row
@@ -129,6 +228,8 @@ def collect_sync_items(
                 source_key=f"dashboard_itemku:{day_str}",
             )
         )
+
+    items.extend(collect_u7buy_sync_items(month_payloads, resolved_u7_months))
     return items
 
 
@@ -170,14 +271,17 @@ def run_sync(
     vps_sync_url: str,
     secret: str,
     target_dates: list[str],
+    u7buy_months: list[str] | None = None,
     dry_run: bool = False,
     notify: bool = True,
 ) -> list[dict]:
-    items = collect_sync_items(dashboard_base_url, target_dates)
+    items = collect_sync_items(
+        dashboard_base_url, target_dates, u7buy_months=u7buy_months
+    )
     results: list[dict] = []
 
     if not items:
-        print(f"[SYNC] Tidak ada profit Itemku > 0 untuk tanggal: {', '.join(target_dates)}")
+        print(f"[SYNC] Tidak ada profit > 0 untuk tanggal: {', '.join(target_dates)}")
         return results
 
     for item in items:
@@ -234,12 +338,15 @@ def main(argv: list[str] | None = None) -> int:
         include_today=args.include_today,
     )
 
+    u7buy_months = build_u7buy_months(today, target_dates, single_date=args.date)
+
     try:
         run_sync(
             dashboard_base_url=dashboard_url,
             vps_sync_url=vps_url,
             secret=secret,
             target_dates=target_dates,
+            u7buy_months=u7buy_months,
             dry_run=args.dry_run,
             notify=not args.quiet,
         )
