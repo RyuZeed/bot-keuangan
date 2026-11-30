@@ -22,8 +22,7 @@ $CmdArgs = "/c `"`"$PythonExe`" `"$ScriptPath`" >> `"$LogFile`" 2>&1`""
 
 $Action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument $CmdArgs -WorkingDirectory $ProjectDir
 $TriggerDaily = New-ScheduledTaskTrigger -Daily -At "00:05"
-$TriggerLogon = New-ScheduledTaskTrigger -AtLogOn
-$TriggerLogon.Delay = "PT2M"
+$Principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
 
 $Settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
@@ -31,15 +30,33 @@ $Settings = New-ScheduledTaskSettingsSet `
     -StartWhenAvailable `
     -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
 
-Register-ScheduledTask `
-    -TaskName $TaskName `
-    -Action $Action `
-    -Trigger @($TriggerDaily, $TriggerLogon) `
-    -Settings $Settings `
-    -Description "Baca profit harian Itemku (PS99 + Blade Ball) dari dashboard lokal lalu kirim ke Bot Keuangan di VPS." `
-    -Force | Out-Null
+# Coba pasang trigger harian + saat login user ini; bila -AtLogOn ditolak tanpa Admin,
+# fallback ke trigger harian (StartWhenAvailable tetap menjalankan bila PC sempat mati).
+try {
+    $TriggerLogon = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $TriggerLogon.Delay = "PT2M"
+    Register-ScheduledTask `
+        -TaskName $TaskName `
+        -Action $Action `
+        -Trigger @($TriggerDaily, $TriggerLogon) `
+        -Principal $Principal `
+        -Settings $Settings `
+        -Description "Baca profit harian Itemku (PS99 + Blade Ball) dari dashboard lokal lalu kirim ke Bot Keuangan di VPS." `
+        -Force | Out-Null
+    $TriggerInfo = "tiap jam 00:05 WIB + 2 menit setelah login Windows"
+} catch {
+    Register-ScheduledTask `
+        -TaskName $TaskName `
+        -Action $Action `
+        -Trigger $TriggerDaily `
+        -Principal $Principal `
+        -Settings $Settings `
+        -Description "Baca profit harian Itemku (PS99 + Blade Ball) dari dashboard lokal lalu kirim ke Bot Keuangan di VPS." `
+        -Force | Out-Null
+    $TriggerInfo = "tiap jam 00:05 WIB (otomatis menyusul saat PC menyala bila sempat mati)"
+}
 
 Write-Host "OK! Jadwal '$TaskName' terpasang."
-Write-Host "- Jalan otomatis tiap jam 00:05 WIB + 2 menit setelah login Windows."
+Write-Host "- Jalan otomatis: $TriggerInfo."
 Write-Host "- Log tersimpan di: $LogFile"
 Write-Host "Untuk tes langsung sekarang, jalankan: Start-ScheduledTask -TaskName '$TaskName'"
